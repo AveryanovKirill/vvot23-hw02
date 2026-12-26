@@ -10,43 +10,32 @@
 
 ## 1. Компоненты и связи
 
-Сплошные линии показывают передачу данных и вызовы, пунктирные — доступ к ресурсам. В первой группе с очередью работает функция `web`. В группе Message Queue функцию `worker` вызывает триггер. Сервисные аккаунты и ключи раскрыты на схеме 5.
+Функция `web` записывает задачи в бакет, читает JSON и PDF и отправляет в очередь только ID. Триггер вызывает `worker`, который работает с тем же бакетом. Зелёные стрелки связывают обе функции с хранилищем, оранжевые показывают путь ID через очередь и триггер. Пунктир обозначает предоставление доступа. Полная схема прав приведена в разделе 5.
 
 ```mermaid
 flowchart TB
-  subgraph FRONT["Доступ через HTTPS"]
-    direction LR
-    U["Браузер"] -->|HTTPS| G["API Gateway<br/>4 маршрута"]
-    G -->|вызов| W["Cloud Functions · web"]
-    K["Lockbox<br/>ключ writer"] -.-> W
-  end
-  subgraph ASYNC["Message Queue"]
-    direction LR
-    Q["Очередь jobs"] -->|1 ID| T["Триггер очереди"]
-    Q -->|после 3 сбоев| X["Очередь failed"]
-  end
-  FRONT -->|ID задачи| ASYNC
-  ASYNC -->|вызов| F["Cloud Functions · worker"]
-  FRONT <-->|JSON и PDF| B[("Object Storage<br/>приватный бакет")]
-  F <-->|файлы и статус| B
-  F -->|запрос MP4| D["Яндекс Диск"]
-  F -->|URI аудио| S["SpeechKit"]
+  U["Браузер"] -->|HTTPS| G["API Gateway<br/>4 маршрута"]
+  G -->|вызов| W["Cloud Functions · web"]
+  K["Lockbox"] -.->|ключ writer| W
+  W <-->|запись задач, чтение JSON и PDF| B[("Object Storage<br/>приватный бакет")]
+  W -->|ID задачи| Q["Message Queue · jobs"]
+  Q -->|один ID| T["Триггер очереди"]
+  Q -->|после 3 сбоев доставки| X["Message Queue · failed"]
+  T -->|вызов с ID| F["Cloud Functions · worker"]
+  F <-->|статусы, временные файлы и PDF| B
+  F <-->|ссылка и MP4| D["Яндекс Диск"]
+  F <-->|URI и текст| S["SpeechKit"]
   S -->|чтение Ogg| B
-  F -->|текст| L["AI Studio<br/>YandexGPT Lite"]
-  subgraph ACL["Доступ к ресурсам"]
-    direction LR
-    M["Resource Manager"] -.->|роли каталога| I["IAM · сервисные аккаунты"]
-  end
-  ACL -.->|invoke, web, writer| FRONT
-  ACL -.->|admin, writer, invoke| ASYNC
-  ACL -.->|worker| F
+  F <-->|текст и конспект| L["AI Studio<br/>YandexGPT Lite"]
+  M["Resource Manager"] -.->|роли каталога| I["IAM · сервисные аккаунты"]
+  I -.->|права web| W
+  I -.->|права worker| F
   classDef fn fill:#105751,stroke:#105751,color:#fff
   classDef data fill:#fff3dd,stroke:#b87717,color:#613e06
   class W,F fn
   class B,Q,X data
-  style ACL fill:#f2f7f6,stroke:#8ab5b0
-  style FRONT fill:#f4f8fc,stroke:#95adbf
-  style ASYNC fill:#fffbf3,stroke:#d9b685
+  linkStyle 3,8 stroke:#087467,stroke-width:3px
+  linkStyle 4,5,7 stroke:#9f570d,stroke-width:2.5px
 ```
 
 ### Почему выбраны эти сервисы
@@ -76,15 +65,16 @@ sequenceDiagram
     U->>G: POST /create
     G->>W: Название и ссылка
     W->>W: Проверить поля, создать ID
-    W->>B: jobs/ID.json · В очереди
-    W->>Q: Отправить ID задачи
-    W-->>G: 303 · Location /jobs
+    W->>B: Записать jobs/ID.json
+    W->>Q: Отправить только ID задачи
+    Q-->>W: Сообщение принято
+    W-->>G: 303 · переход к /jobs
     G-->>U: Перенаправление
     U->>G: GET /jobs
     G->>W: Запросить список задач
     W->>B: Прочитать записи jobs/
     B-->>W: Данные и статусы
-    W-->>G: HTML · новые сверху
+    W-->>G: HTML со списком
     G-->>U: Страница со списком
 ```
 
@@ -100,22 +90,26 @@ sequenceDiagram
     participant D as Яндекс Диск
     participant S as SpeechKit
     participant L as YandexGPT Lite
-    T->>F: ID задачи
-    F->>B: Статус по версии JSON
-    F->>D: Проверить доступ и тип файла
-    D-->>F: Ссылка загрузки и MP4
-    F->>B: MP4 в tmp/
-    F->>F: FFmpeg · моно Ogg Opus
-    F->>B: Аудио в tmp/
-    F->>S: Распознать по URI аудио
+    T->>F: ID задачи из jobs
+    F->>B: Прочитать JSON
+    B-->>F: Задача и версия
+    F->>B: Записать «В обработке»
+    F->>D: Проверить доступ, тип и размер, скачать MP4
+    D-->>F: Файл MP4
+    F->>B: Записать MP4 в tmp/
+    F->>F: FFmpeg · MP4 → Ogg
+    F->>B: Записать Ogg в tmp/
+    F->>S: Распознать речь по адресу Ogg
+    S-->>F: ID операции
     S->>B: Прочитать Ogg
     F->>S: Опрос по ID операции
-    S-->>F: Распознанный текст
-    F->>B: Сохранить текст
-    F->>L: Составить конспект по тексту
-    L-->>F: Конспект
-    F->>F: ReportLab · собрать PDF
-    F->>B: PDF, статус, очистка tmp/
+    S-->>F: Расшифровка речи
+    F->>B: Запись текста в tmp/
+    F->>L: Составить конспект по расшифровке
+    L-->>F: Готовый конспект
+    F->>F: ReportLab · создать PDF
+    F->>B: Сохранить PDF
+    F->>B: Статус и очистка tmp/
     F-->>T: Завершение вызова
 ```
 
@@ -141,15 +135,15 @@ sequenceDiagram
     participant B as Приватный бакет
     U->>G: GET /pdf?id=…
     G->>W: Вызов от имени invoke
-    W->>B: Прочитать jobs/ID.json по IAM
-    B-->>W: Текущий статус
+    W->>B: Чтение jobs/ID.json
+    B-->>W: Статус задачи
     alt Задача успешно завершена
-        W->>B: Получить pdf/ID.pdf по IAM
+        W->>B: Чтение pdf/ID.pdf
         B-->>W: Байты документа
         W-->>G: 200 · application/pdf
         G-->>U: Скачать notes-ID.pdf
-    else Документ недоступен
-        W-->>G: 404
+    else PDF не готов или отсутствует
+        W-->>G: 404 · нет PDF
         G-->>U: Документ не найден
     end
 ```
@@ -157,6 +151,8 @@ sequenceDiagram
 Общий список публичный. Авторизуется именно функция при чтении бакета. Браузер получает файл от приложения без ключа хранилища. Для некорректного ID, отсутствующего объекта или задачи без готового документа приложение возвращает 404.
 
 ## 5. Сервисные аккаунты и права
+
+Стрелки справа показывают разрешённые действия. Terraform помещает ключ `writer` в Lockbox. Функция `web` получает его для отправки сообщений в очередь. Шлюз и триггер вызывают функции от имени `invoke`.
 
 ```mermaid
 flowchart LR
@@ -168,16 +164,16 @@ flowchart LR
   I --> F["worker"]
   A -->|управление| Q["Очереди jobs и failed"]
   R -->|отправка в jobs| Q
-  R -->|версия секрета| K["Lockbox"]
-  W -->|чтение секрета| K
-  V -->|вызов через шлюз и триггер| G["Cloud Functions"]
-  V -->|чтение jobs| Q
-  W -->|чтение и запись| B["Object Storage"]
+  V -->|вызов web и worker| G["Cloud Functions"]
+  V -->|чтение из jobs| Q
+  W -->|чтение секрета| K["Lockbox<br/>ключ writer"]
+  W -->|запись JSON, чтение JSON и PDF| B["Object Storage"]
   F -->|чтение, запись, удаление| B
   F -->|распознавание| S["SpeechKit"]
   F -->|конспект| L["AI Studio<br/>YandexGPT Lite"]
   classDef role fill:#105751,stroke:#105751,color:#fff
   class A,R,V,W,F role
+  linkStyle 11,12 stroke:#087467,stroke-width:2.5px
 ```
 
 `main.tf` описывает бакет, две очереди, две функции, триггер и шлюз. В `iam.tf` объявлены пять сервисных аккаунтов, восемь назначений ролей в каталоге, два статических ключа, секрет Lockbox, версия секрета и право web на чтение его содержимого. Всего это 25 управляемых ресурсов Terraform. API Диска, SpeechKit и AI Studio вызываются как готовые сервисы.
